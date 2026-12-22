@@ -3,6 +3,7 @@ package com.pillpronto.data.repository
 import com.pillpronto.data.local.dao.EnrolledMedicationDao
 import com.pillpronto.data.local.entity.EnrolledMedicationEntity
 import com.pillpronto.domain.model.EnrolledMedication
+import com.pillpronto.domain.recognition.RecognitionPipelineVersion
 import com.pillpronto.domain.recognition.toByteArray
 import com.pillpronto.domain.recognition.toFloatArray
 import com.pillpronto.domain.repository.EnrolledMedicationRepository
@@ -12,12 +13,14 @@ class EnrolledMedicationRepositoryImpl @Inject constructor(
     private val dao: EnrolledMedicationDao
 ) : EnrolledMedicationRepository {
 
-    override suspend fun save(codCim: String, embedding: FloatArray) {
+    override suspend fun save(codCim: String, embedding: FloatArray, sourceImage: ByteArray) {
         dao.insert(
             EnrolledMedicationEntity(
                 codCim = codCim,
                 embedding = embedding.toByteArray(),
-                capturedAt = System.currentTimeMillis()
+                capturedAt = System.currentTimeMillis(),
+                sourceImage = sourceImage,
+                pipelineVersion = RecognitionPipelineVersion.CURRENT
             )
         )
     }

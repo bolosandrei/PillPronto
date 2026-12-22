@@ -14,5 +14,13 @@ data class EnrolledMedicationEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val codCim: String,
     val embedding: ByteArray,
-    val capturedAt: Long
+    val capturedAt: Long,
+    // v11 (Faza 4e): cadrul BRUT rotit, pre-detectie (JPEG) — acelasi bitmap trimis la
+    // YoloSegModel.detect() la capturare. Pastrat ca sa poata fi RE-procesat integral
+    // (detect->crop->embed) de ReembedStaleEnrollmentsProcessor la o viitoare actualizare de
+    // model, fara ca userul sa reinroleze manual.
+    val sourceImage: ByteArray,
+    // v11 (Faza 4e): versiunea pipeline-ului (detector+embedder) cu care a fost calculat
+    // `embedding` — vezi domain/recognition/RecognitionPipelineVersion.
+    val pipelineVersion: Int
 )

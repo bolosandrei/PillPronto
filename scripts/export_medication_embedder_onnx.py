@@ -5,6 +5,12 @@ Util cand exportul ONNX a picat separat de antrenare (ex. lipsea pachetul `onnxs
 exportatorul "dynamo" din PyTorch recent) — antrenarea (partea lenta) ramane neatinsa, doar
 reincarcam `.pt`-ul deja salvat si reexportam.
 
+Exporta prin `EmbeddingNetRawExport` (NU `EmbeddingNet` direct) — elimina `nn.functional.normalize`
+final din grafului ONNX/TFLite (incompatibil cu delegate-ul GPU LiteRT, gasit pe device
+2026-12-22, vezi docstring-ul clasei in `train_medication_embedder.py`). Greutatile ramase
+(features/avgpool/embedding_head) sunt IDENTICE cu cele antrenate — doar un op final e omis la
+export, fara reantrenare.
+
 RULARE (acelasi venv `.venv-train` ca `train_medication_embedder.py`):
 
     python scripts/export_medication_embedder_onnx.py
@@ -17,7 +23,7 @@ from pathlib import Path
 
 import torch
 
-from train_medication_embedder import DEFAULT_OUTPUT_DIR, EmbeddingNet, export_onnx
+from train_medication_embedder import DEFAULT_OUTPUT_DIR, EmbeddingNet, EmbeddingNetRawExport, export_onnx
 
 
 def parse_args() -> argparse.Namespace:
@@ -35,8 +41,9 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = EmbeddingNet().to(device)
     model.load_state_dict(torch.load(args.weights, map_location=device))
+    export_model = EmbeddingNetRawExport(model).to(device)
 
-    export_onnx(model, args.output, device)
+    export_onnx(export_model, args.output, device)
 
 
 if __name__ == "__main__":

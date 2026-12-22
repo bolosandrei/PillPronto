@@ -50,20 +50,23 @@ class EnrollMedicationViewModelTest {
         dataActualizare = ""
     )
 
+    private fun capture(seed: Float) = EnrollmentCapture(floatArrayOf(seed), byteArrayOf(seed.toInt().toByte()))
+
     @Test
     fun `onCapturesReady actualizeaza captureCount`() = runTest {
-        vm.onCapturesReady(listOf(floatArrayOf(0.1f), floatArrayOf(0.2f), floatArrayOf(0.3f)))
+        vm.onCapturesReady(listOf(capture(0.1f), capture(0.2f), capture(0.3f)))
 
         assertEquals(3, vm.state.value.captureCount)
     }
 
     @Test
     fun `alegerea unei sugestii salveaza cate un rand per embedding capturat`() = runTest {
-        vm.onCapturesReady(listOf(floatArrayOf(0.1f), floatArrayOf(0.2f)))
+        vm.onCapturesReady(listOf(capture(0.1f), capture(0.2f)))
 
         vm.onSuggestionPicked(sampleEntry())
 
         assertEquals(2, enrolledMedicationRepository.saved.size)
+        assertEquals(2, enrolledMedicationRepository.savedSourceImages.size)
         assertTrue(enrolledMedicationRepository.saved.all { it.first == "W43451001" })
         assertEquals("ASPIRINA 500mg", vm.state.value.lastSaved?.denumireComerciala)
     }
@@ -77,7 +80,7 @@ class EnrollMedicationViewModelTest {
 
     @Test
     fun `reset goleste starea`() = runTest {
-        vm.onCapturesReady(listOf(floatArrayOf(0.1f)))
+        vm.onCapturesReady(listOf(capture(0.1f)))
 
         vm.reset()
 

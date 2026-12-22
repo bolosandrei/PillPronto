@@ -7,7 +7,9 @@ import com.pillpronto.domain.model.EnrolledMedication
  * Supabase — spre deosebire de `GtinMappingRepository`, aici datele sunt health-adjacent (arată
  * ce medicamente înrolează userul), nu fapte publice de produs. */
 interface EnrolledMedicationRepository {
-    suspend fun save(codCim: String, embedding: FloatArray)
+    // sourceImage = cadrul BRUT (JPEG) pre-detectie, pastrat pt. re-embedding automat la o
+    // viitoare actualizare de model (Faza 4e) — vezi ReembedStaleEnrollmentsProcessor.
+    suspend fun save(codCim: String, embedding: FloatArray, sourceImage: ByteArray)
 
     // Faza 4c — nearest-neighbor la runtime (`RecognizeMedicationUseCase`) citeste toata galeria.
     suspend fun findAll(): List<EnrolledMedication>

@@ -45,5 +45,6 @@ class PillProntoApp : Application(), Configuration.Provider {
         maintenanceScheduler.scheduleGtinMappingSeedImport()
         maintenanceScheduler.scheduleGtinCatalogSync()
         maintenanceScheduler.scheduleExpiryAlerts()
+        maintenanceScheduler.scheduleReembedStaleEnrollments()
     }
 }

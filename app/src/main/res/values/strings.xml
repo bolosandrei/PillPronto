@@ -209,8 +209,7 @@
     <string name="associate_gtin_reset_button">Scanează următorul</string>
 
     <string name="enroll_medication_title">Înrolare medicament (experimental)</string>
-    <string name="enroll_medication_capture_hint">Aliniază cutia în interiorul dreptunghiului și apasă „Adaugă captură" din mai multe unghiuri (recomandăm 3-5), apoi „Continuă".</string>
-    <string name="enroll_medication_add_capture_button">Adaugă captură</string>
+    <string name="enroll_medication_capture_hint">Urmează pașii de mai jos — capturile se fac automat, fără să apeși niciun buton, de fiecare dată când cutia e ținută stabilă în chenar.</string>
     <string name="enroll_medication_capture_count">Capturi: %1$d</string>
     <string name="enroll_medication_continue_button">Continuă</string>
     <string name="enroll_medication_model_missing">Model AI lipsă din aplicație (.tflite) — se arată doar feed-ul de cameră, fără detecție.</string>
@@ -220,6 +219,11 @@
     <string name="enroll_medication_reset_button">Înrolează următorul</string>
     <string name="enroll_medication_clear_gallery_button">Șterge galeria locală (după schimbarea modelului)</string>
     <string name="enroll_medication_gallery_cleared">Galeria locală a fost golită.</string>
+    <string name="enroll_medication_step_align">Aliniază cutia în chenar</string>
+    <string name="enroll_medication_step_rotate">Pas %1$d/%2$d — rotește ușor cutia pentru un alt unghi</string>
+    <string name="enroll_medication_manual_capture_fallback_button">Captură manuală</string>
+    <string name="enroll_medication_low_quality_hint">Imagine neclară — ține cutia mai stabil</string>
+    <string name="recognition_no_box_detected">Nu am detectat nicio cutie — încearcă din nou</string>
 
     <string name="recognize_medication_title">Recunoaștere medicament (experimental)</string>
     <string name="recognize_medication_hint">Aliniază cutia deja înrolată în interiorul dreptunghiului și apasă „Recunoaște".</string>

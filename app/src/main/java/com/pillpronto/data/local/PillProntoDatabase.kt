@@ -41,8 +41,11 @@ import com.pillpronto.data.local.entity.TreatmentEntity
     // v10: tabel local_account_profiles — mapare cont (userId) -> profil local (patientProfileId)
     //      pe acest device, fix pt. izolarea datelor locale intre conturi (un cont nou nu mai
     //      vede local tratamentele contului anterior). STRICT locala, NU se sincronizeaza.
+    // v11: sourceImage (JPEG, cadrul BRUT pre-crop) + pipelineVersion pe EnrolledMedicationEntity —
+    //      self-healing re-embed automat la actualizare de model (detector SI/SAU embedder), vezi
+    //      ReembedStaleEnrollmentsWorker (Faza 4e). STRICT locala, ca restul tabelului (v9).
     // fallbackToDestructiveMigration.
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class PillProntoDatabase : RoomDatabase() {

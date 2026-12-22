@@ -44,28 +44,35 @@ import com.pillpronto.R
 import com.pillpronto.core.permissions.Permissions
 import com.pillpronto.core.ui.components.BackTopAppBar
 import com.pillpronto.domain.model.RecognitionResult
+import com.pillpronto.data.vision.MedicationEmbedderModel
+import com.pillpronto.data.vision.YoloSegModel
+import com.pillpronto.data.vision.cropToBox
+import com.pillpronto.domain.vision.pickBestDetection
 import com.pillpronto.ui.vision.CameraPreview
-import com.pillpronto.ui.vision.MedicationEmbedderModel
 import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 private const val TAG = "RecognizeMedicationScreen"
 
-// Acelasi ghidaj static ca EnrollMedicationScreen (fara detectie YOLO — vezi motivarea acolo).
-// Consistenta cu ghidajul de la inrolare conteaza: userul incadreaza cutia la fel la ambii pasi.
+// Ghidaj vizual (ajutor de aliniere) — nu mai alimenteaza crop-ul (Faza 4e, vezi docstring-ul
+// ecranului), dar ramane util ca sa aproprie cutia de centru, unde detectorul o prinde mai sigur.
 private const val GUIDE_WIDTH_FRACTION = 0.7f
 private const val GUIDE_HEIGHT_FRACTION = 0.5f
 
-/** Ecran experimental de recunoastere pe UN SINGUR obiect (Faza 4c-i) — indreapta camera spre o
- * cutie deja inrolata (Faza 4b) si apasa "Recunoaste": calculeaza embedding-ul crop-ului central
- * si il compara cu galeria locala (`RecognizeMedicationUseCase`, nearest-neighbor + prag).
+/** Ecran experimental de recunoastere pe UN SINGUR obiect (Faza 4c-i, crop fixat in Faza 4e) —
+ * indreapta camera spre o cutie deja inrolata (Faza 4b) si apasa "Recunoaste": calculeaza
+ * embedding-ul crop-ului STRANS produs de detectorul propriu (`YoloSegModel`+`cropToBox`, ca la
+ * `VisionScanScreen`/`EnrollMedicationScreen`) si il compara cu galeria locala
+ * (`RecognizeMedicationUseCase`, nearest-neighbor + prag).
  *
- * **Fara detectie multi-obiect / contur / AR** — acelea raman conditionate de existenta unui
- * detector propriu antrenat pe cutii de medicamente (YOLO generic COCO nu are aceasta clasa,
- * vezi CLAUDE.md, motivul amanarii initiale a Fazei 4c). Acest ecran valideaza doar acuratetea
- * recunoasterii in sine, pe un obiect central, cu acelasi pattern de ghidaj static ca la inrolare.
- */
+ * **Fix Faza 4e**: pana acum folosea un `centerCrop` static (fundal inclus) — motivarea de atunci
+ * ("COCO generic n-are clasa cutie de medicamente") e stale, `YoloSegModel` foloseste detectorul
+ * PROPRIU din Faza 4c-ii incoace. Crop-ul larg de aici si cel strans de la inrolare produceau
+ * embeddings prea diferite ca sa treaca pragul de similaritate — cauza reala a medicamentelor
+ * inrolate aparand neidentificate la recunoastere. **Fara detectie multi-obiect/contur/AR/secventa
+ * ghidata** (interogare UNICA, nu sesiune de inrolare — acelea raman specifice
+ * `VisionScanScreen`/`EnrollMedicationScreen`). */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RecognizeMedicationScreen(
@@ -90,11 +97,14 @@ fun RecognizeMedicationScreen(
     }
 
     var embedderLoadFailed by remember { mutableStateOf(false) }
+    var detectorLoadFailed by remember { mutableStateOf(false) }
     val embedderHolder = remember { mutableStateOf<MedicationEmbedderModel?>(null) }
+    val detectorHolder = remember { mutableStateOf<YoloSegModel?>(null) }
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val scope = rememberCoroutineScope()
 
     var latestBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var noBoxDetected by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
         embedderHolder.value = runCatching { MedicationEmbedderModel(context) }
@@ -103,9 +113,16 @@ fun RecognizeMedicationScreen(
                 embedderLoadFailed = true
             }
             .getOrNull()
+        detectorHolder.value = runCatching { YoloSegModel(context) }
+            .onFailure { e ->
+                Log.e(TAG, "Nu s-a putut incarca detectorul de cutii (.tflite lipsa din assets/?)", e)
+                detectorLoadFailed = true
+            }
+            .getOrNull()
 
         onDispose {
             runCatching { embedderHolder.value?.close() }
+            runCatching { detectorHolder.value?.close() }
             analyzerExecutor.shutdown()
         }
     }
@@ -158,11 +175,22 @@ fun RecognizeMedicationScreen(
                         .fillMaxHeight(GUIDE_HEIGHT_FRACTION)
                         .border(BorderStroke(2.dp, Color.White))
                 )
-                if (embedderLoadFailed) {
+                if (embedderLoadFailed || detectorLoadFailed) {
                     Text(
                         text = stringResource(R.string.enroll_medication_model_missing),
                         color = Color.White,
                         modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.6f))
+                            .padding(8.dp),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else if (noBoxDetected) {
+                    Text(
+                        text = stringResource(R.string.recognition_no_box_detected),
+                        color = Color.White,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                             .background(Color.Black.copy(alpha = 0.6f))
                             .padding(8.dp),
@@ -206,16 +234,23 @@ fun RecognizeMedicationScreen(
                 Button(
                     onClick = {
                         val bitmap = latestBitmap
+                        val detector = detectorHolder.value
                         val embedder = embedderHolder.value
-                        if (bitmap != null && embedder != null) {
+                        if (bitmap != null && detector != null && embedder != null) {
                             scope.launch(Dispatchers.Default) {
-                                val crop = centerCrop(bitmap, GUIDE_WIDTH_FRACTION, GUIDE_HEIGHT_FRACTION)
-                                val embedding = embedder.embed(crop)
-                                vm.onEmbeddingComputed(embedding)
+                                val detection = pickBestDetection(detector.detect(bitmap))
+                                val crop = detection?.let { cropToBox(bitmap, it) }
+                                if (crop == null) {
+                                    noBoxDetected = true
+                                } else {
+                                    noBoxDetected = false
+                                    val embedding = embedder.embed(crop)
+                                    vm.onEmbeddingComputed(embedding)
+                                }
                             }
                         }
                     },
-                    enabled = latestBitmap != null && embedderHolder.value != null && !state.isRecognizing,
+                    enabled = latestBitmap != null && detectorHolder.value != null && embedderHolder.value != null && !state.isRecognizing,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(stringResource(R.string.recognize_medication_button))
@@ -230,15 +265,4 @@ private fun rotateIfNeeded(bitmap: Bitmap, rotationDegrees: Int): Bitmap {
     if (rotationDegrees == 0) return bitmap
     val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-}
-
-/** Decupeaza regiunea centrala corespunzatoare ghidajului vizual — identic
- * `EnrollMedicationScreen.centerCrop`, ca userul sa incadreze la fel la ambii pasi (inrolare si
- * recunoastere). */
-private fun centerCrop(bitmap: Bitmap, widthFraction: Float, heightFraction: Float): Bitmap {
-    val cropWidth = (bitmap.width * widthFraction).toInt().coerceIn(1, bitmap.width)
-    val cropHeight = (bitmap.height * heightFraction).toInt().coerceIn(1, bitmap.height)
-    val left = (bitmap.width - cropWidth) / 2
-    val top = (bitmap.height - cropHeight) / 2
-    return Bitmap.createBitmap(bitmap, left, top, cropWidth, cropHeight)
 }
