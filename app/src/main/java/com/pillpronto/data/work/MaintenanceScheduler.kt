@@ -103,4 +103,17 @@ class MaintenanceScheduler @Inject constructor(
             request
         )
     }
+
+    /** Self-healing la actualizari de model (Faza 4e) — vezi ReembedStaleEnrollmentsProcessor.
+     * REPLACE, nu KEEP (spre deosebire de importurile de seed): trebuie sa reusesca garantat la
+     * urmatoarea pornire, nu doar o data — un restart rapid de proces nu trebuie sa lase blocata
+     * o incercare anterioara nereusita. */
+    fun scheduleReembedStaleEnrollments() {
+        val request = OneTimeWorkRequestBuilder<ReembedStaleEnrollmentsWorker>().build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            ReembedStaleEnrollmentsWorker.STARTUP_UNIQUE_NAME,
+            ExistingWorkPolicy.REPLACE,
+            request
+        )
+    }
 }

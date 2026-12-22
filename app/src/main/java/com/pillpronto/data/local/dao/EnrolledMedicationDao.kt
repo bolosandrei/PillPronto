@@ -19,4 +19,10 @@ interface EnrolledMedicationDao {
     // (dimensiuni diferite -> cosineSimilarity arunca eroare de validare).
     @Query("DELETE FROM enrolled_medications")
     suspend fun deleteAll()
+
+    // Faza 4e — folosit de ReembedStaleEnrollmentsProcessor dupa ce re-ruleaza pipeline-ul
+    // (detect->crop->embed) pe `sourceImage` stocat; suprascrie DOAR embedding-ul+versiunea,
+    // codCim/capturedAt/sourceImage raman neatinse.
+    @Query("UPDATE enrolled_medications SET embedding = :embedding, pipelineVersion = :pipelineVersion WHERE id = :id")
+    suspend fun updateEmbedding(id: Long, embedding: ByteArray, pipelineVersion: Int)
 }

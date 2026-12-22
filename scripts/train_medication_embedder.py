@@ -119,6 +119,29 @@ class EmbeddingNet(nn.Module):
         return nn.functional.normalize(x, p=2, dim=1)
 
 
+class EmbeddingNetRawExport(nn.Module):
+    """Wrapper DOAR pt. export (folosit de `export_onnx`, NU la antrenare) — identic cu
+    `EmbeddingNet.forward()` dar FARA `nn.functional.normalize` final. Gasit pe device
+    (2026-12-22): acel L2-normalize baga in graf-ul ONNX/TFLite un pattern reduce-sum->rsqrt->div
+    pe care delegate-ul GPU LiteRT nu-l poate compila (CompiledModel.create cu Accelerator.GPU
+    arunca `LiteRtException: Failed to compile model`, reprodus consistent, in timp ce
+    `YoloSegModel` - fara acest op in graf - compileaza GPU fara probleme). Eliminarea e sigura
+    FARA reantrenare si FARA pierdere de acuratete: `domain/recognition/CosineSimilarity.kt`
+    imparte deja explicit la `sqrt(normA)*sqrt(normB)` pt. ambii vectori - e invariant la scara,
+    deci rezultatul de similaritate e identic indiferent daca embedding-ul e normalizat in model
+    sau nu. `EmbeddingNet.forward()` (antrenare, ArcFaceLoss) ramane NESCHIMBAT - doar graful
+    exportat la inferenta pe device se schimba."""
+
+    def __init__(self, inner: EmbeddingNet) -> None:
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.inner.features(x)
+        x = self.inner.avgpool(x)
+        return self.inner.embedding_head(x)
+
+
 def build_train_transforms() -> transforms.Compose:
     # Fara flip orizontal: textul de pe o cutie reala nu apare niciodata oglindit — un flip ar
     # invata modelul pe o distributie ireala. Restul augmentarilor compenseaza fundalul constant
@@ -196,7 +219,7 @@ def train(data_dir: Path, output_dir: Path, epochs: int, batch_size: int, iterat
     torch.save(model.state_dict(), weights_path)
     print(f"\nGreutati salvate la: {weights_path}")
 
-    export_onnx(model, output_dir / "medication_embedder.onnx", device)
+    export_onnx(EmbeddingNetRawExport(model).to(device), output_dir / "medication_embedder.onnx", device)
 
 
 def export_onnx(model: nn.Module, output_path: Path, device: torch.device) -> None:
@@ -212,7 +235,7 @@ def export_onnx(model: nn.Module, output_path: Path, device: torch.device) -> No
         dynamo=False,  # exportatorul "clasic" — cel nou (dynamo) cere pachetul onnxscript
     )
     print(f"Model ONNX exportat la: {output_path}")
-    print("Urmatorul pas (Colab, ca la exportul YOLO): converteste la .tflite — vezi instructiunile din docstring.")
+    print("Urmatorul pas: python scripts/convert_medication_embedder_tflite.py (local, .venv-tflite — NU Colab, vezi docstring-ul acelui script).")
 
 
 def parse_args() -> argparse.Namespace:

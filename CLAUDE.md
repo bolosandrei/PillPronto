@@ -1062,6 +1062,102 @@ backlog separat.
 - **NECONFIRMAT** — PR #29 rămâne DRAFT, nemergeuit. Nimic din testarea live (app + rularea
   scriptului pgTAP în SQL Editor) nu s-a făcut încă. **Sesiunea viitoare începe aici.**
 
+### Faza 4e — fix crop enrolment/recunoaștere + self-healing la update de model + capturi ghidate (implementat, testat live pe device — 2026-12-22, NECOMIS)
+
+**Context**: după retrenarea detectorului (Faza 4d), un medicament REAL deja înrolat apărea
+gri/neidentificat la recunoaștere, deși detectorul însuși funcționa corect (cutia de ciocolată,
+testată tot atunci, arăta corect gri = neidentificat). **Diagnostic confirmat prin citire directă
+de cod** (nu presupunere): `EnrollMedicationScreen.kt`/`RecognizeMedicationScreen.kt` foloseau
+amândouă un `centerCrop` static (dreptunghi fix, fundal inclus) — motivarea de atunci era corectă
+("COCO generic n-are clasă cutie de medicamente"), dar devenise stale din Faza 4c-ii încoace
+(`YoloSegModel` folosește detectorul PROPRIU). `VisionScanScreen` (Faza 5a) folosea deja
+`detect()→cropToBox()` (crop strâns, fundal mascat) — crop larg la înrolare + crop strâns la
+recunoaștere = embeddings prea diferite ca să treacă pragul de similaritate (embedder-ul e deja
+documentat sensibil la fundal, Faza 4c-i).
+
+Userul a cerut, pe lângă fix-ul de crop, ca arhitectura să evite reînrolarea manuală la orice
+actualizare viitoare de model (detector ȘI/SAU embedder) — atât pt. useri obișnuiți cât și pt.
+contribuitori de încredere cu zeci de medicamente înrolate.
+
+- **Self-healing la actualizări de model**: `EnrolledMedicationEntity` capătă `sourceImage:
+  ByteArray` (cadrul BRUT JPEG, pre-detecție — același bitmap trimis la `detect()`) +
+  `pipelineVersion: Int` (`PillProntoDatabase` v10→v11). `domain/recognition/
+  RecognitionPipelineVersion.CURRENT` — constantă bump-uită de developer la fiecare model nou.
+  `ReembedStaleEnrollmentsWorker` (`data/work/`, pattern `GtinMappingSeedImportWorker`, dar
+  `ExistingWorkPolicy.REPLACE` nu `KEEP` — trebuie să reușească garantat) rulează la fiecare
+  pornire, găsește rândurile cu versiune veche, re-rulează pipeline-ul COMPLET (detect→alege cea
+  mai bună detecție→crop+mască→embed) pe cadrul brut stocat, suprascrie embedding-ul+versiunea —
+  FĂRĂ nicio acțiune a userului. Stocarea cadrului BRUT (nu doar crop-ul) înseamnă adaptare
+  automată și la viitoare îmbunătățiri ale DETECTORULUI, nu doar ale embedder-ului.
+- **Mutare pachet** (mecanică, fără schimbare de logică): `YoloSegModel.kt`/
+  `MedicationEmbedderModel.kt`/`DetectionCrop.kt` din `ui/vision/` → `data/vision/` — noul Worker
+  (`data/`) nu putea importa din `ui/` fără a inversa regula arhitecturală documentată (secțiunea
+  4). Noi: `domain/vision/DetectionSelection.kt` (`pickBestDetection`, alege scorul maxim —
+  `EnrollMedicationScreen`/`RecognizeMedicationScreen`/`ReembedStaleEnrollmentsProcessor` nu
+  aveau niciun helper pt. "alege UN obiect dintr-o listă de detecții", spre deosebire de
+  `VisionScanScreen` care procesează toate detecțiile urmărite).
+- **Redesign capturi la înrolare, inspirat de fluxuri KYC bancare** (cerut explicit de user,
+  fundamentat cu cercetare nouă înainte de implementare — `note_studiu_lucrari.md` #92-94,
+  consolidat în `plan_consolidare_research.md` secțiunea A.1 și `bibliografie_research.md`
+  Partea II secțiunea K): `EnrollMedicationScreen` trece de la "un buton apăsat liber de N ori,
+  la orice unghi" la o secvență GHIDATĂ de 4 pași (aliniere + 3 rotații), cu AUTO-CAPTURE
+  declanșat de un "stability gate" (`domain/vision/DetectionStability.kt` — `updateStability`/
+  `isHeldFor`, prag de mișcare susținut 500ms) adaptat de la un ghidaj mobil de capturi din
+  literatură (#92, Zhang et al. — acolo telefonul se mișcă în jurul unui obiect static, aici
+  CUTIA se mișcă în mână, deci gate-ul urmărește stabilitatea cutiei DETECTATE, nu IMU). Prag
+  ieftin de claritate (`data/vision/ImageQuality.kt::isSharpEnough`, varianta gradientului
+  orizontal pe o grilă mică, fără dependență nouă) respinge cadre vizibil neclare. Buton manual de
+  rezervă per pas, pt. robustețe dacă detectorul nu prinde cutia pe un fundal/lumină dificilă.
+  Deliberat FĂRĂ nicio normalizare de unghi post-captură — a doua lucrare citită (#93, Norman &
+  Farid) a confirmat din direcție independentă că o corecție algoritmică de unghi DUPĂ captură
+  înrăutățește recunoașterea biometrică, nu o îmbunătățește — corectitudinea vine din ghidaj, nu
+  din reparare ulterioară. A treia lucrare investigată (#94) a fost RESPINSĂ explicit (răspunde
+  la o întrebare diferită — potrivire shot-count la meta-learning, nu la galerie pe embedder
+  deja antrenat/înghețat) — practica existentă (3-5 capturi) rămâne nemodificată.
+- **Bug real găsit + fixat în aceeași sesiune, separat de fix-ul de crop**: `MedicationEmbedderModel`
+  eșua CONSISTENT la compilare GPU (`LiteRtException: Failed to compile model`, reprodus de 2 ori,
+  fallback grațios la CPU deja funcțional — nu un crash), în timp ce `YoloSegModel` compila GPU
+  fără probleme imediat alături. Cauză confirmată: `EmbeddingNet.forward()`
+  (`scripts/train_medication_embedder.py`) se termină cu `nn.functional.normalize(x, p=2, dim=1)`
+  — acel L2-normalize bagă în graful ONNX/TFLite un pattern (reduce-sum→rsqrt→div) pe care
+  delegate-ul GPU LiteRT nu-l compilează, spre deosebire de graful detectorului (fără acest op).
+  **Fix fără reantrenare**: `domain/recognition/CosineSimilarity.kt` împarte deja explicit la
+  `sqrt(normA)*sqrt(normB)` pt. ambii vectori — e invariant la scară, deci rezultatul de
+  similaritate e identic indiferent dacă embedding-ul e normalizat în model sau nu. `EmbeddingNetRawExport`
+  (wrapper NOU, DOAR pt. export — `EmbeddingNet.forward()` folosit la antrenare rămâne neschimbat)
+  omite normalize-ul final; `export_medication_embedder_onnx.py` exportă prin acest wrapper;
+  reconversie locală `.venv-tflite`/`onnx2tf` (confirmată, NU Colab pt. acest model) → dimensiune
+  embedding neschimbată (128), doar nenormalizat. `medication_embedder_float32.tflite` înlocuit în
+  assets.
+- **Validare REALĂ (nu simulată) a arhitecturii self-healing**: bump `RecognitionPipelineVersion.CURRENT`
+  1→2 (exact scenariul "embedder nou livrat"), reinstalare FĂRĂ a șterge datele aplicației. La
+  următoarea pornire, `ReembedStaleEnrollmentsWorker` a găsit și re-procesat toate cele 8 capturi
+  deja înrolate (din 2 sesiuni anterioare de testare) — confirmat prin inspecție directă SQLite pe
+  device (`adb exec-out run-as com.pillpronto cat databases/pillpronto.db` + `sqlite3` local,
+  tehnica deja stabilă în proiect): toate 8 rânduri `pipelineVersion = 2`, `embedding` 512 bytes
+  (=128 floats, dimensiune neschimbată), `sourceImage` 175-225KB (cadre reale, nu goale) — **FĂRĂ
+  nicio acțiune a userului, fără „Șterge galeria locală", fără reînrolare**. Recunoaștere retestată
+  după re-embedding automat — confirmă match corect (82% similaritate) pe medicamentul înrolat.
+- **FINDING nou, separat — confirmă empiric un risc deja documentat (Faza 4d, "Pas 0")**: aceeași
+  sesiune de retestare a arătat cutia de ciocolată (neînrolată) oscilând 66% ("necunoscut",
+  corect) / 70% ("recunoscut" ca medicamentul înrolat, GREȘIT) — exact pe muchia
+  `SIMILARITY_THRESHOLD = 0.7f`. Cu un singur medicament înrolat, `SIMILARITY_MARGIN` nu oferă
+  nicio protecție reală (fără al 2-lea candidat de comparat). **Userul a decis explicit să NU
+  abordeze asta azi** — rămâne backlog „Faza 4d, Pas 0", sesiune dedicată viitoare (vezi secțiunea
+  8b, deja prioritate maximă acolo).
+- **Verificare**: `./gradlew testDebugUnitTest` + `./gradlew assembleDebug` — ambele trec curat.
+  Teste noi: `DetectionSelectionTest`, `DetectionStabilityTest` (pure, domain/vision),
+  `EnrolledMedicationDaoTest` extins (instrumentat, `updateEmbedding` round-trip). Teste
+  existente actualizate pt. noile semnături (`EnrollMedicationUseCaseTest`,
+  `EnrollMedicationViewModelTest`, `FakeEnrolledMedicationRepository` — `savedSourceImages`
+  separat de `saved`, ca `RecognizeMedicationUseCaseTest`/`ClearEnrolledMedicationsUseCaseTest`
+  să nu fie atinse, scriu direct în `saved` ocolind `save()`).
+- **NECOMIS** — toate schimbările (Kotlin + scripturi Python + asset `.tflite` nou) sunt locale,
+  neadăugate la git, fără branch/PR. Cercetarea nouă (#92-94) e deja scrisă în
+  `note_studiu_lucrari.md`/`plan_consolidare_research.md`/`bibliografie_research.md`/`thesis.bib`.
+  **Sesiunea viitoare**: commit+push+PR+merge (dacă userul confirmă); apoi Faza 4d Pas 0
+  (hardening recunoaștere — prag adaptiv, calibrare fundal gol) rămâne următorul subiect mare.
+
 ---
 
 ## 8. CE URMEAZĂ — TODO
@@ -1149,8 +1245,269 @@ backlog separat.
   - **Sesiunea viitoare începe DE FAPT la Faza 1.5f/1.5g** (PR #29, vezi mai sus) — testare live
     (app + script pgTAP), apoi merge. Faza 5 (sesiune foto + 5c) rămâne independentă, de reluat
     când userul are pozele sau vrea să înceapă spike-ul ARCore.
-- **Faza 6 — Chatbot RAG + interacțiuni:** RAG peste tratament activ + prospecte, guardrails + disclaimere, verificare interacțiuni medicamentoase.
+- **Faza 4d (propusă, derivată din cercetare amplă 2026-12-18/19) — hardening recunoaștere +
+  extindere date detector, NEÎNCEPUTĂ:**
+  - *Siguranță (prioritate maximă)*: Pas 0, înainte de orice altceva — testează empiric rata de
+    fals-pozitiv a `RecognizeMedicationUseCase` pe cutii NEÎNROLATE (3 surse independente din
+    cercetare arată 74-84% fals-"recunoscut" pe clase neantrenate cu metric learning fără
+    protecție — risc direct: culoare greșită = status de doză greșit afișat). De proiectat
+    ÎMPREUNĂ (aceeași zonă de cod): prag adaptiv per-medicament (percentile pe distanțe
+    intra-clasă din enrollment) + calibrare pe crop-uri de fundal gol (din exemple negative) +
+    re-rank contextual folosind `isDoseActionable`. Centrare (CL2N) înainte de similaritate
+    cosine — cost aproape zero, de verificat întâi dacă ArcFace/`CosineSimilarity.kt` acoperă
+    deja parțial. Agregare/verificare pe multiple cadre la recunoaștere (nu doar o inferență per
+    track confirmat).
+    **CONFIRMAT EMPIRIC pe device, nu doar teoretic (2026-12-22, Faza 4e)**: cu un singur
+    medicament înrolat, `RecognitionScreen` a dat pe o cutie de ciocolată NEÎNROLATĂ 66%
+    ("necunoscut", corect) la o încercare și **70% ("recunoscut" ca medicamentul înrolat, GREȘIT)**
+    la alta — exact pe muchia `SIMILARITY_THRESHOLD = 0.7f` (`RecognizeMedicationUseCase.kt`).
+    Observație suplimentară, nedocumentată până acum: cu UN SINGUR medicament înrolat,
+    `SIMILARITY_MARGIN` (0.05) nu oferă nicio protecție reală — nu există al 2-lea candidat de
+    comparat, deci singura barieră e pragul brut de 0.7. Userul a decis explicit (2026-12-22) să
+    NU abordeze asta azi — rămâne Pas 0, următoarea sesiune dedicată acestui subiect.
+  - **Extindere date pt. detectorul de cutii — IMPLEMENTATĂ, testată, 2026-12-20**: 3 scripturi
+    noi (`download_background_textures.py`, `copy_paste_augment.py`,
+    `import_roboflow_box_dataset.py`, `import_kaggle_box_dataset.py`) au extins
+    `scripts/artifacts/box_dataset/` de la 80 la **13.070 imagini train** (val rămas STRICT pe
+    cele 12 poze reale originale, niciodată extins): 68 reale + 400 copy-paste (măști SAM
+    proprii peste texturi DTD CC BY 4.0) + 12.207 Roboflow Universe + 395 Kaggle.
+    - **Lecție critică găsită prin verificare vizuală** (nu doar metadate API/titlu): din 13
+      dataset-uri candidate (10 Roboflow + 3 Kaggle), **5 au fost excluse DUPĂ inspecție**, nu
+      doar din precauție teoretică — 3 respinse preventiv din metadate (clase goale, amestec
+      cutie+fiolă, pastile individuale), dar 2 ALTELE (Roboflow "medicine-images", 5710 poze +
+      Kaggle "Drug Name Detection", 1823 poze) PĂREAU curate din titlu/clase, dar la verificare
+      vizuală (suprapunere poligon pe imagine) s-a descoperit că bounding box-ul era pus STRICT
+      pe textul/logo-ul de produs (0.7%-23.3% din imagine), NU pe cutia întreagă — ar fi învățat
+      modelul greșit. Al 3-lea Kaggle (vencerlanz09, 20k+ poze) nu avea deloc etichete de poziție
+      (dataset de clasificare, nu detecție) — posibil util pt. o viitoare reantrenare a
+      EMBEDDER-ULUI (structură pe foldere), nu pt. detector acum.
+    - **Convenție nouă de reținut**: orice dataset extern nou se verifică vizual (suprapunere
+      poligon, câteva zeci de exemple) ÎNAINTE de a fi lăsat în `box_dataset`, nu doar din
+      metadate — metodă stabilită, reutilizabilă.
+    - Sesiunea foto proprie nouă rămâne în backlog, complementară — dataset-ul extern nu o
+      înlocuiește, doar reduce presiunea imediată.
+    - **Antrenare + conversie — FINALIZATĂ (2026-12-22)**: antrenare locală pe CPU (AMD Ryzen 7
+      9800X3D, fără GPU NVIDIA disponibil — AMD/ROCm nesuportat de Ultralytics pe Windows,
+      doar Linux) — ~29 ore, oprit automat prin early-stopping la epoca 74 (`patience=20`,
+      ultimul record la epoca 54). Prima încercare Colab s-a întrerupt la epoca 59/100 din
+      cauza limitei de utilizare GPU gratuită Colab ("Cannot connect to GPU backend") —
+      checkpoint-ul nu fusese salvat pe Drive, reluat de la zero local. Metrici finale (pe cele
+      12 poze de validare reale — probabil umflate de un val set mic, vezi mai jos):
+      Box mAP50=0.995/mAP50-95=0.972, Mask mAP50=0.995/mAP50-95=0.961. Export la `.tflite` tot
+      prin Colab (CPU, fără limită de GPU — `model.export(format="tflite", imgsz=640)`, notă:
+      Ultralytics 8.4.83+ a redenumit formatul la `"litert"`, `"tflite"` ramane alias
+      deprecated dar functional identic — fișierul rezultat e tot `.tflite`, nicio schimbare
+      de format binar). Layout verificat identic cu modelul anterior (channel-first,
+      NCHW `[1,3,640,640]` input, detecție `[1,37,8400]`, proto `[1,32,160,160]`) — ZERO
+      schimbări necesare în `YoloSegModel.kt`/`YoloOutputDecoder.kt`/`MaskDecoder.kt`. Copiat
+      la `app/src/main/assets/medication_box_detector.tflite`, suprapunând modelul vechi
+      (antrenat pe doar 80 poze). **De testat live pe device** — pas următor, neexecutat încă.
+    - **Reantrenare viitoare cu split de validare mai mare**: 12 poze val e statistic slab;
+      split-ul corect (10% din Roboflow+Kaggle, stratificat pe sursă, STRICT exclus din train)
+      trebuie stabilit ÎNAINTE de antrenare, nu adăugat după (altfel validare pe date deja
+      văzute de model = leakage). Amânat pentru următoarea reantrenare (sesiune foto nouă SAU
+      acces la placă video NVIDIA — userul a amânat explicit reantrenarea până atunci).
+  - *Benchmark arhitectură detector* (la extinderea dataset-ului): YOLOv8n-seg vs YOLO11n-seg
+    (deja planificat) + **RF-DETR** (Apache 2.0, transformer, exportă TFLite nativ) ca al
+    treilea candidat — posibil mai robust pe scene dense (mai multe cutii simultan) și rezolvă
+    problema de licență de mai jos. OBB (bounding box orientat) dacă rotația cutiilor rămâne
+    problemă — alternative non-Ultralytics: OrientedDet, OBBDetection (Apache 2.0).
+  - *Îmbunătățiri embedder* (la viitoarea reantrenare): BAS (Background Activation Suppression,
+    de investigat tehnic hook în MobileNetV3/TFLite); CBP (bilinear pooling) pt. diferențiere
+    dozaj/text; DINOv2 (Apache 2.0, Meta) ca backbone alternativ, de testat A/B contra
+    MobileNetV3+ArcFace; coarse-to-fine (crop pe eticheta mică pt. grupuri confundabile); CRML
+    (Channel-Rectifier online adaptation) — candidat serios dacă background-invarianța nu se
+    rezolvă suficient altfel, efort mare (meta-antrenare) acceptat explicit; verificare de
+    calitate a capturii la enrollment (respinge cadre întunecate/blur) înainte de salvare.
+  - *Licențiere* (decizie 2026-12-19): YOLO11n-seg actual e AGPL-3.0 (poziția Ultralytics
+    acoperă și greutățile exportate) — acceptabil acum (proiectul poate rămâne open-source), de
+    reconsiderat (Enterprise Ultralytics sau migrare la RF-DETR) dacă aplicația devine
+    comercială/closed-source. EdgeSAM = licență necomercială, de evitat dacă devine vreodată
+    relevant (nu e cazul acum — SAM rămâne strict offline, MobileSAM e Apache-2.0, fără
+    problemă).
+  - *Date de antrenare — proces*: fișier `folder_to_codcim.csv` lângă `Poze Antrenare Model/`,
+    mapând fiecare folder la exact un `codCim` din Nomenclator — elimină ambiguitatea și
+    pregătește un eventual import automat al galeriei de enrollment din foldere.
+  - *Nuanță reconsiderată (clustering k-means pt. rafinare mască)*: respins pt. recunoaștere
+    LIVE (190-250ms, prea costisitor pe cadru), DAR la ENROLLMENT (userul așteaptă explicit o
+    captură, buget de latență mult mai larg) ar putea fi fezabil — candidat de prioritate
+    foarte joasă, DOAR dacă masca brută SAM/YOLO-seg se dovedește insuficient de precisă la
+    enrollment.
+  - *Feature flags pt. un eventual studiu factorial viitor* (prioritate joasă): posibilitate
+    de a activa/dezactiva independent remindere și alertă Aparținător per instalare/cont, ca
+    să se poată izola contribuția fiecărui feature la aderență într-un studiu pilot mai
+    riguros — nu urgent, dar arhitectural ieftin de pregătit din timp.
+  - *Adherence journaling* (prioritate medie-mare): câmp opțional "motiv" la marcarea unei
+    doze SKIPPED/MISSED (din notificare și din „Azi"), bazat pe taxonomia validată Voils
+    (uitare/alte medicamente/nu m-am simțit rău/teamă efecte termen lung/efect secundar/cost).
+    Extensie mică `DoseLog`/`LogDoseUseCase`, similar precedentului `cantitate` (Faza 2a).
+  - *Stopgap instalare pe telefonul Aparținătorului* (prioritate joasă): alternativă ieftină,
+    DIFERITĂ de soluția majoră deja planificată (profil dependent, multi-profil local Room) —
+    doar dacă se dorește ceva provizoriu pt. pacient fără smartphone propriu.
+  - *Aparținător cu interacțiune ACTIVĂ* (idee UX deferată, prioritate joasă): confirmă el
+    însuși o doză asistată, nu doar vizualizare read-only — relevant DOAR dacă se extinde
+    vreodată suportul pt. pacienți dependenți de îngrijire activă (backlog "profil dependent").
+- **Faza 6 — Chatbot RAG + interacțiuni:** RAG peste tratament activ + prospecte, guardrails +
+  disclaimere, verificare interacțiuni medicamentoase. **Blueprint de design derivat din
+  cercetare amplă (2026-12), NEÎNCEPUT:**
+  - *Prompt de sistem*: adaptează șabloanele publicate COMPLETE găsite în literatură (engleză +
+    german — confirmă generalizarea peste limbi) — persona + grounding strict la documente,
+    ton empatic obligatoriu (interzice formulări care sugerează vina pacientului, interzice
+    "Da"/"Sigur" la început ca falsă certitudine), redirecționare politicoasă la off-topic,
+    anti-halucinație explicit, citare OBLIGATORIE a sursei (document+secțiune) la finalul
+    răspunsului, formulare EXACTĂ de avertisment pt. răspunsuri din cunoștințe generale. Prompt
+    FIX, server-side, needitabil de user — validat empiric în literatură ca rezistent la
+    jailbreak/prompt injection.
+  - *Verificare interacțiuni — delimitare arhitecturală CRITICĂ*: STRICT strat determinist
+    separat (bază de date structurată de interacțiuni), NICIODATĂ "întreabă LLM-ul despre toate
+    interacțiunile" — dovadă alarmantă din literatură: ChatGPT brut a ratat ~71% din
+    interacțiunile clinic relevante și ~90% din cele cu risc de prelungire QTc (potențial
+    fatale), plus 90% inconsistență la repetarea aceleiași întrebări. RAG/grounding ajută
+    conversația, NU verificarea exhaustivă/sistematică. De investigat surse deschise fezabile
+    pt. piața RO/UE (echivalent DrugBank) — curatare manuală tip panel-experți nefezabilă la
+    scară de teză, dar principiul arhitectural (strat separat determinist) rămâne obligatoriu.
+  - *Corpus RAG*: strat intermediar de conținut PATIENT-FRIENDLY curat, NU RAG direct pe
+    prospecte/RCP brute (dense/ambigue) — risc demonstrat empiric de interpretare clinică
+    greșită venind din formularea tehnică a sursei, nu din model. De validat explicit calitatea
+    RAG pe terminologie medicală ÎN ROMÂNĂ (risc semnalat: degradare cunoscută a LLM-urilor pe
+    limbi non-engleze).
+  - *QA/evaluare*: adoptă RAGAS (3 metrici: relevanță răspuns, precizie context, fidelitate
+    sursă) cu set de întrebări sintetice generate din corpusul propriu; test de consecvență
+    SBERT (aceeași întrebare repetată, similaritate semantică); logare (anonimizată, cu
+    consimțământ) a cazurilor de fallback pe cunoștințe generale ca semnal pt. completarea
+    corpusului; monitorizare pe CATEGORIE de întrebare, nu doar scor agregat (performanță
+    puternic inegală pe sub-domenii e un tipar confirmat, nu o excepție).
+  - *UX conversațional*: afișează explicit sursa (document/secțiune) direct în interfață, nu
+    doar citare internă în prompt (mecanism de încredere, validat empiric ca insuficient
+    acoperit doar de acuratețe); "explicații funcționale clare" (ce poate/nu poate face
+    chatbot-ul, ex. "nu pot înlocui sfatul medical") ca cerință de PRIM RANG de la proiectare,
+    nu adăugată ulterior — cea mai mare pondere găsită într-un studiu dedicat de prioritizare;
+    cadru de proiectare în 4 straturi progresive (uzabilitate de bază → înțelegere funcțională →
+    interacțiune generativă → control și încredere/corectare erori); NU investi disproporționat
+    în navigare clasică (meniuri) pt. componenta de chat — găsit indiferent la satisfacție în
+    context conversațional, spre deosebire de UI static; testează explicit latența percepută
+    (streaming de răspuns), nu doar corectitudinea.
+  - *Feature nou — mesagerie proactivă pe convingeri specifice*: chestionar scurt de
+    bariere/convingeri (posibil chiar MMAS-8) identifică bariera SPECIFICĂ a pacientului →
+    motor de reguli simplu direcționează conținut din chatbot EXACT către acea barieră,
+    proactiv, nu doar reactiv la întrebare.
+  - *Feature nou — constrângeri de administrare RELATIVE*: gol real identificat — PillPronto
+    modelează reminderele STRICT pe oră absolută (`Treatment.times`/`DoseSlot`), fără suport
+    pt. "cu 30 min înainte de masă"/"cu mâncare" — relevant clinic (exemplu citat: medicație
+    tiroidă ineficientă dacă orarul relativ nu e respectat). De evaluat complexitatea
+    (schimbare de model de date) separat.
+  - *Principiu pt. input vocal, dacă se adaugă vreodată*: "voice-first, NU voice-only" —
+    păstrează întotdeauna alternativă vizuală/tactilă alături de voce.
+  - *Idee notată, în afara scopului curent*: STOPP/START (criterii clinice pt. medicamente
+    nepotrivite vârstei) — concept DISTINCT de verificarea interacțiunilor, posibilă extensie
+    viitoare.
+  - *Motivație de siguranță de reținut*: incident real citat în literatură (pacient cu idei
+    suicidare după o doză mare de Gabapentin, fără să știe că era efect secundar posibil) —
+    accesul clar la informații despre efecte secundare trebuie să fie parte centrală a Fazei 6,
+    nu opțională/secundară reminderelor.
+- **Confidențialitate socială & escaladare notificări** (propus, din cercetare amplă 2026-12),
+  NEÎNCEPUT:
+  - **Notificare discretă** (prioritate medie, cost mic): opțiune ca textul de pe ecranul de
+    blocare să fie generic ("ai un memento"), fără numele medicamentului — motivat de stigmă
+    socială documentată (pacienți care evită administrarea vizibilă în public).
+  - **Granularitate de consimțământ Aparținător** (prioritate joasă-medie): opțiune "doar
+    alertă la doză ratată, FĂRĂ vizibilitate completă a listei de tratamente" — nivel mai
+    restrâns decât read-only complet actual, separă explicit "notificare" de "vizibilitate".
+  - **Protocol de escaladare multi-canal** (prioritate medie, de proiectat ca unitate): vizual→
+    sonor→SMS/apel→alertă umană (Aparținător/coordonator), mai gradual decât o simplă repetare
+    — de verificat întâi dacă `ReminderReceiver`/`DoseActionReceiver` escaladează deja ceva, cu
+    atenție la riscul de "oboseală de alertă".
+  - **Scor de aderență GRADUAL** (prioritate joasă, opțiune arhitecturală de reținut): ±3h de
+    la ora programată = scor complet, ±6h = jumătate, altfel 0 — alternativă/completare la
+    binarul TAKEN/MISSED din `AdherenceCalculator.compute` azi; de evaluat dacă merită
+    complexitatea suplimentară pt. precizia academică a PDC/MPR.
 - **Faza 7 — Hardening & studiu:** GDPR (consimțământ, ștergere), battery optimization, teste, instrumentare pentru studiul pilot de aderență.
+- **Accesibilitate & uzabilitate vârstnici** (propus, derivat din cercetare amplă 2026-12 — 25
+  surse dedicate, inclusiv 2 review-uri mari + surse cu praguri numerice/date empirice), cross-
+  cutting (afectează ecrane existente, nu o fază nouă izolată), NEÎNCEPUT:
+  - **CANDIDAT ACȚIONABIL, prioritate RIDICATĂ — audit UI dedicat (checklist + praguri
+    cuantificate)**: parcurge ecranele existente (`TodayScreen`, `AddTreatmentScreen`,
+    `AccountScreen`, `SettingsScreen` etc.) contra: font ≥20pt bază, greutate ≥700, interlinie
+    ≥1.5x, contrast țintă 21:1 (minim 7:1 text mic, 4.5:1 text mare — mai strict ca WCAG
+    standard), ținte de atingere ≥7-10mm + spațiere minimă 8dp între controale adiacente
+    (confirmat independent de 2 surse). Verifică explicit: orice iconiță STRICT fără etichetă
+    textuală; mărimea VIZUALĂ a iconițelor mici (ex. gear/setări `TopAppBar`) — nu doar
+    hit-box-ul tehnic; feedback vizual CLAR la confirmarea unei doze din `TodayScreen` (nu doar
+    schimbare subtilă de culoare); liste de selecție (sugestii Nomenclator, liste cu stare)
+    evidențiază ÎNTREG rândul la selecție, nu doar un control mic; ecranele cu selecție
+    dintr-o listă folosesc butoane RADIO explicite, nu carduri clickabile fără indicator;
+    toate dialogurile/pop-up-urile au element explicit de închidere (probabil deja OK —
+    Material3 `AlertDialog` are butoane explicite by design, dar de confirmat, nu presupus).
+  - **CANDIDAT ACȚIONABIL, prioritate medie — design de setări**: panou de configurare
+    STRATIFICAT (simplu: doar contrast/lizibilitate/temă/modalitate; avansat: separat) pe
+    ecranul "Setări" existent (PR #33) + mecanism de UNDO pt. setările de accesibilitate recent
+    schimbate + reset/ieșire de urgență la implicit.
+  - **CANDIDAT ACȚIONABIL, prioritate RIDICATĂ — audit de conținut/ton** (DIFERIT și
+    complementar de auditul vizual de mai sus): parcurge `strings.xml` pt. limbaj infantilizant,
+    mesaje bazate pe frică/presiune (ex. verifică explicit tonul `CaregiverAlertNotifier`/
+    `ExpiryAlertNotifier` — NU trebuie să sune alarmist/culpabilizant), reprezentare stereotipă;
+    feedback la acțiuni reușite NEUTRU, nu entuziast fals (ex. "Task complete" nu "Great job!");
+    terminologie consistentă ÎN INTERIORUL aplicației (nu "Next" în unele locuri, "Done" în
+    altele pt. aceeași acțiune); "Cancel" poate fi interpretat ca finalitate (anulare
+    abonament), nu "undo" — de verificat termenul folosit; copywriting anti-ageist la
+    reformulări (evită conotație de declin cognitiv, ex. stil "am avut o zi bună" nu formulare
+    clinică/negativă, dacă se adaugă vreun ecran de self-report).
+  - **CANDIDAT ACȚIONABIL, prioritate RIDICATĂ, verificare de SIGURANȚĂ**: confirmă explicit
+    că autocorrectul telefonului e dezactivat pe câmpurile de dozaj/unitate din
+    `AddTreatmentScreen` — risc documentat real (alt studiu): autocorrectul poate schimba
+    silențios unitatea introdusă (ex. "mcg"→"mg", eroare de 1000x), netesizată de utilizator.
+  - **CANDIDAT de verificare, prioritate medie**: risc de cuvinte aproape-omofone/omografe
+    confundate la traducerea RO/EN (deja implementată) — de verificat atent, risc necunoscut
+    fără testare reală; validare flexibilă a formatului la intrare numerică (ex. dozaj) —
+    tolerează variații de format rezonabile.
+  - **CANDIDAT ACȚIONABIL, prioritate medie — onboarding**: tutorial VIDEO/demonstrație (nu
+    doar text) la prima utilizare — gol confirmat de 2 surse independente (PillPronto nu are
+    azi niciun tutorial dincolo de alegerea rolului, Faza 1.5b); ecran de onboarding care
+    explică explicit CE rezolvă PillPronto (nu doar CUM se folosește) — utilitatea percepută
+    s-a dovedit predictorul CEL MAI PUTERNIC al adopției, peste ușurința de utilizare; manual
+    PE HÂRTIE opțional pt. userii cu confort scăzut în fața ecranelor (idee netestată,
+    prioritate joasă-medie).
+  - **CANDIDAT ACȚIONABIL, prioritate medie — feature nou**: funcție de export/trimitere
+    (email/PDF) a listei complete de tratamente, utilă pt. vizite la medic — gol real,
+    neimplementat.
+  - **CANDIDAT ACȚIONABIL, prioritate medie**: secțiune Help/FAQ accesibilă din ecranele
+    principale — gol real, confirmat explicit (nu există azi).
+  - **CANDIDAT ACȚIONABIL, prioritate mare, de inclus DE LA PROIECTARE Fazei 6**: opțiune
+    explicită de dezactivare a funcțiilor AI (chatbot) — cerință de inclus din start, nu
+    adăugată ulterior.
+  - **CANDIDAT ACȚIONABIL, prioritate joasă, de verificat**: acceptă AMBELE tipuri de input
+    (apăsare scurtă ȘI lungă) ca răspuns valid pe butoanele critice — unii useri țin apăsat
+    în loc să atingă scurt.
+  - **CANDIDAT ACȚIONABIL, prioritate medie**: text-to-speech pt. conținut educațional ȘI pt.
+    interacțiune (chestionare citite cu voce tare, nu doar conținut pasiv) — extensie a
+    accesibilității; interfață VOCALĂ de INTRARE (recunoaștere vorbire), nu doar TTS de ieșire
+    — confirmat de multiple surse independente ca direcție de cercetat; principiu obligatoriu
+    dacă se adaugă vreodată input vocal: "voice-first, NU voice-only" — păstrează mereu
+    alternativă vizuală/tactilă.
+  - **Notă de personalizare, de reținut ca principiu**: vârstnicii NU sunt grup omogen —
+    diversitate mare de nevoi (vedere/cogniție/motricitate) ȘI preferințe uneori
+    CONTRADICTORII — nevoie reală de personalizare (panoul stratificat de mai sus), nu un
+    singur "design corect universal"; de tratat "vârsta cognitivă", nu vârsta cronologică, ca
+    reper de proiectare.
+  - **Notă pt. autentificare viitoare** (2FA/magic link, dacă se adaugă vreodată): să NU se
+    bazeze exclusiv pe coduri cu timp limitat/text mic/CAPTCHA.
+  - **Conexiune cu backlog existent**: limitarea "UUID local per instalare"
+    (`LocalPatientProfileProvider`, secțiunea 8a) capătă o justificare suplimentară de
+    incluziune pt. dispozitive PARTAJATE (scenariul "pacient vârstnic + telefon al familiei"),
+    nu doar o chestiune tehnică de arhitectură.
+  - **Gol onest de recunoscut pt. un eventual studiu pilot**: PillPronto a fost testat intens
+    pe device fizic, dar DE DEZVOLTATOR, nu într-un studiu formal cu participanți vârstnici —
+    de luat în calcul dacă studiul pilot de aderență (CLAUDE.md teză secțiunea 5) include și o
+    componentă de uzabilitate cu vârstnici reali, nu doar PDC/MPR; instrumentul MASS (Mobile
+    Adherence Satisfaction Scale, validat specific pe aplicații de aderență) ca alternativă
+    candidat la SUS generic pt. acel studiu.
+  - **CANDIDAT ACȚIONABIL, prioritate medie — grafic de traiectorie a aderenței**: pe ecranul
+    "Aderență" existent (Pacient) și pe `PatientDetailScreen` (Aparținător), adaugă un grafic
+    de aderență pe săptămână/lună, NU doar un PDC/MPR agregat final — `DoseLog` (deja
+    timestamped) conține deja datele necesare, FĂRĂ nicio schimbare de arhitectură. Util atât
+    ca feature real pt. Pacient/Aparținător (vede tendința, nu doar un număr static) cât și ca
+    prezentare mai bogată a rezultatelor pt. un eventual studiu pilot — conectat direct cu
+    cerința deja notată "dashboard/grafice Aparținător" (cerințe 2026-10-26).
 
 ---
 

@@ -49,34 +49,54 @@ import com.pillpronto.R
 import com.pillpronto.core.permissions.Permissions
 import com.pillpronto.core.ui.components.BackTopAppBar
 import com.pillpronto.core.ui.components.NomenclatureSuggestions
+import com.pillpronto.data.vision.MedicationEmbedderModel
+import com.pillpronto.data.vision.YoloSegModel
+import com.pillpronto.data.vision.cropToBox
+import com.pillpronto.data.vision.isSharpEnough
+import com.pillpronto.domain.vision.StabilityState
+import com.pillpronto.domain.vision.isHeldFor
+import com.pillpronto.domain.vision.pickBestDetection
+import com.pillpronto.domain.vision.updateStability
 import com.pillpronto.ui.vision.CameraPreview
-import com.pillpronto.ui.vision.MedicationEmbedderModel
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 private const val TAG = "EnrollMedicationScreen"
 
-// Proportia ghidajului central fata de intreg cadrul previzualizat — user-ul aliniaza cutia in
-// interiorul acestui dreptunghi, in loc sa depindem de o detectie YOLO (modelul COCO generic NU
-// are o clasa "cutie de medicamente" — confirmat deja empiric la Faza 3a-ii — deci fluxul de
-// inrolare nu se poate lega de `Detection`, spre deosebire de `VisionScanScreen`).
+// Proportia ghidajului central fata de intreg cadrul previzualizat — ramane doar ca ajutor vizual
+// de aliniere (Faza 4e: captura reala e acum decisa de detectorul propriu + stability gate, NU de
+// acest dreptunghi static — vezi mai jos `onFrame`/`updateStability`).
 private const val GUIDE_WIDTH_FRACTION = 0.7f
 private const val GUIDE_HEIGHT_FRACTION = 0.5f
 
+// Secventa ghidata de capturi (Faza 4e, inspirata de fluxuri KYC + fundamentata in
+// note_studiu_lucrari.md #92/#93): aliniere + N-1 rotatii, auto-capture cand detectorul propriu
+// confirma o cutie bine incadrata TINUTA stabil — nu un buton apasat liber de userul la orice unghi.
+private const val ENROLLMENT_STEP_COUNT = 4
+private const val STABILITY_HOLD_MS = 500L
+private const val CAPTURE_LOCKOUT_MS = 1500L
+
 private enum class EnrollStep { CAPTURE, CONFIRM }
 
-/** Ecran experimental de înrolare a unui medicament nou (Faza 4b) — capturează embeddings din
- * mai multe unghiuri ale cutiei, apoi userul alege manual produsul corect din Nomenclator
- * (human-in-the-loop, decizia stabilă din arhitectura de teză). Salvează CÂTE UN RÂND per
- * captură (nu un vector mediat — vezi `EnrolledMedicationRepository`), STRICT local, fără
- * sincronizare Supabase (health-adjacent).
+/** Ecran experimental de înrolare a unui medicament nou (Faza 4b, redesign Faza 4e) — capturează
+ * embeddings dintr-o secvență GHIDATĂ de unghiuri (aliniere + rotații), apoi userul alege manual
+ * produsul corect din Nomenclator (human-in-the-loop, decizia stabilă din arhitectura de teză).
+ * Salvează CÂTE UN RÂND per captură (nu un vector mediat — vezi `EnrolledMedicationRepository`),
+ * STRICT local, fără sincronizare Supabase (health-adjacent).
  *
- * **Fără detecție YOLO** (spre deosebire de `VisionScanScreen`) — modelul COCO generic nu are o
- * clasă "cutie de medicamente", deci legarea capturii de o `Detection` ar bloca fluxul complet
- * pt. cazul de utilizare real (confirmat empiric pe device, 2026-09-11: niciun obiect detectat pe
- * o cutie reală). În loc, un ghidaj vizual static (dreptunghi centrat) + crop central fix la
- * captură — pattern comun la fluxuri de "aliniază obiectul în cadru" (scanere de coduri etc.).
+ * **Captură ghidată + auto-capture** (Faza 4e, înlocuiește crop-ul static din Faza 4b/4c-i —
+ * motivarea de atunci era corectă pt. modelul COCO generic de la vremea respectivă, dar e azi
+ * stale: `YoloSegModel` folosește detectorul PROPRIU de cutii din Faza 4c-ii încoace, exact ce
+ * folosește deja `VisionScanScreen`). Fiecare pas afișează o instrucțiune, iar captura se
+ * declanșează automat când detectorul confirmă o cutie bine încadrată, TINUTĂ stabilă câteva
+ * cadre consecutive (`updateStability`/`isHeldFor` — un "stability gate" adaptat de la ghidajul
+ * mobil de capturi din literatură, vezi `note_studiu_lucrari.md` #92, dar bazat pe stabilitatea
+ * cutiei DETECTATE, nu pe IMU — aici cutia se mișcă în mână, nu telefonul în jurul unui obiect
+ * static). Buton manual de rezervă per pas, pt. robustețe dacă detectorul nu prinde cutia pe un
+ * fundal/lumină dificilă. Deliberat FĂRĂ nicio normalizare de unghi post-captură — corectitudinea
+ * vine din ghidaj, nu din reparare ulterioară (`note_studiu_lucrari.md` #93).
  *
  * Pasul de confirmare (căutare + salvare) folosește `EnrollMedicationViewModel`, pattern identic
  * `AssociateGtinViewModel`. */
@@ -105,14 +125,19 @@ fun EnrollMedicationScreen(
     }
 
     var embedderLoadFailed by remember { mutableStateOf(false) }
+    var detectorLoadFailed by remember { mutableStateOf(false) }
     val embedderHolder = remember { mutableStateOf<MedicationEmbedderModel?>(null) }
+    val detectorHolder = remember { mutableStateOf<YoloSegModel?>(null) }
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val scope = rememberCoroutineScope()
 
-    // Ultimul cadru analizat — citit de butonul "Adauga captura" (apasat pe thread-ul UI), scris
-    // din thread-ul executorului de analiza (State Compose e thread-safe).
+    // Ultimul cadru analizat — citit si de butonul de rezerva "Captura manuala" (apasat pe
+    // thread-ul UI), scris din thread-ul executorului de analiza (State Compose e thread-safe).
     var latestBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    val capturedEmbeddings = remember { mutableStateListOf<FloatArray>() }
+    val capturedCaptures = remember { mutableStateListOf<EnrollmentCapture>() }
+    var stability by remember { mutableStateOf(StabilityState()) }
+    var lockoutUntilMs by remember { mutableStateOf(0L) }
+    var showLowQualityHint by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
         embedderHolder.value = runCatching { MedicationEmbedderModel(context) }
@@ -121,10 +146,26 @@ fun EnrollMedicationScreen(
                 embedderLoadFailed = true
             }
             .getOrNull()
+        detectorHolder.value = runCatching { YoloSegModel(context) }
+            .onFailure { e ->
+                Log.e(TAG, "Nu s-a putut incarca detectorul de cutii (.tflite lipsa din assets/?)", e)
+                detectorLoadFailed = true
+            }
+            .getOrNull()
 
         onDispose {
             runCatching { embedderHolder.value?.close() }
+            runCatching { detectorHolder.value?.close() }
             analyzerExecutor.shutdown()
+        }
+    }
+
+    // Odata ce secventa ghidata s-a incheiat (sau userul a oprit-o mai devreme din "Continua"),
+    // trece automat la pasul de confirmare.
+    LaunchedEffect(capturedCaptures.size) {
+        if (capturedCaptures.size >= ENROLLMENT_STEP_COUNT && step == EnrollStep.CAPTURE) {
+            vm.onCapturesReady(capturedCaptures.toList())
+            step = EnrollStep.CONFIRM
         }
     }
 
@@ -149,10 +190,20 @@ fun EnrollMedicationScreen(
                 Modifier.fillMaxSize().padding(padding).padding(innerPadding),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val stepIndex = capturedCaptures.size
                 Text(
                     stringResource(R.string.enroll_medication_capture_hint),
                     modifier = Modifier.padding(horizontal = 16.dp),
                     style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    text = if (stepIndex == 0) {
+                        stringResource(R.string.enroll_medication_step_align)
+                    } else {
+                        stringResource(R.string.enroll_medication_step_rotate, minOf(stepIndex + 1, ENROLLMENT_STEP_COUNT), ENROLLMENT_STEP_COUNT)
+                    },
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    style = MaterialTheme.typography.titleMedium
                 )
 
                 Box(Modifier.fillMaxWidth().weight(1f)) {
@@ -162,27 +213,72 @@ fun EnrollMedicationScreen(
                         onFrame = { imageProxy ->
                             try {
                                 val rotation = imageProxy.imageInfo.rotationDegrees
-                                latestBitmap = rotateIfNeeded(imageProxy.toBitmap(), rotation)
+                                val bitmap = rotateIfNeeded(imageProxy.toBitmap(), rotation)
+                                latestBitmap = bitmap
+
+                                val now = System.currentTimeMillis()
+                                val detector = detectorHolder.value
+                                val embedder = embedderHolder.value
+                                val inLockout = now < lockoutUntilMs
+                                val sequenceDone = capturedCaptures.size >= ENROLLMENT_STEP_COUNT
+
+                                if (inLockout || sequenceDone || detector == null || embedder == null) {
+                                    stability = StabilityState()
+                                } else {
+                                    val detection = pickBestDetection(detector.detect(bitmap))
+                                    stability = updateStability(stability, detection, now)
+                                    if (detection != null && stability.isHeldFor(now, STABILITY_HOLD_MS)) {
+                                        if (isSharpEnough(bitmap)) {
+                                            val crop = cropToBox(bitmap, detection)
+                                            if (crop != null) {
+                                                val embedding = embedder.embed(crop)
+                                                capturedCaptures.add(EnrollmentCapture(embedding, bitmapToJpeg(bitmap)))
+                                                lockoutUntilMs = now + CAPTURE_LOCKOUT_MS
+                                                stability = StabilityState()
+                                                showLowQualityHint = false
+                                            }
+                                        } else {
+                                            showLowQualityHint = true
+                                        }
+                                    }
+                                }
                             } catch (e: Exception) {
-                                Log.e(TAG, "Eroare la citirea unui cadru", e)
+                                Log.e(TAG, "Eroare la procesarea unui cadru", e)
                             } finally {
                                 imageProxy.close()
                             }
                         }
                     )
-                    // Ghidaj vizual static (NU detectie) — userul aliniaza cutia in interior.
+                    // Ghidaj vizual (ajutor de aliniere, NU mai alimenteaza direct captura) — bordura
+                    // se coloreaza cat timp o cutie e tinuta stabila (feedback tip "stai asa").
                     Box(
                         Modifier
                             .align(Alignment.Center)
                             .fillMaxWidth(GUIDE_WIDTH_FRACTION)
                             .fillMaxHeight(GUIDE_HEIGHT_FRACTION)
-                            .border(BorderStroke(2.dp, Color.White))
+                            .border(
+                                BorderStroke(
+                                    2.dp,
+                                    if (stability.stableSinceMs != null) MaterialTheme.colorScheme.primary else Color.White
+                                )
+                            )
                     )
-                    if (embedderLoadFailed) {
+                    if (embedderLoadFailed || detectorLoadFailed) {
                         Text(
                             text = stringResource(R.string.enroll_medication_model_missing),
                             color = Color.White,
                             modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.Black.copy(alpha = 0.6f))
+                                .padding(8.dp),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else if (showLowQualityHint) {
+                        Text(
+                            text = stringResource(R.string.enroll_medication_low_quality_hint),
+                            color = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
                                 .background(Color.Black.copy(alpha = 0.6f))
                                 .padding(8.dp),
@@ -196,32 +292,41 @@ fun EnrollMedicationScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        stringResource(R.string.enroll_medication_capture_count, capturedEmbeddings.size),
+                        stringResource(R.string.enroll_medication_capture_count, capturedCaptures.size),
                         style = MaterialTheme.typography.bodyMedium
                     )
-                    Button(
+                    // Rezerva pt. cazul cand detectorul nu prinde cutia (fundal/lumina dificila) —
+                    // forteaza o captura imediat, FARA stability/claritate gate (override explicit).
+                    OutlinedButton(
                         onClick = {
                             val bitmap = latestBitmap
+                            val detector = detectorHolder.value
                             val embedder = embedderHolder.value
-                            if (bitmap != null && embedder != null) {
+                            if (bitmap != null && detector != null && embedder != null) {
                                 scope.launch(Dispatchers.Default) {
-                                    val crop = centerCrop(bitmap, GUIDE_WIDTH_FRACTION, GUIDE_HEIGHT_FRACTION)
-                                    val embedding = embedder.embed(crop)
-                                    capturedEmbeddings.add(embedding)
+                                    val detection = pickBestDetection(detector.detect(bitmap))
+                                    val crop = detection?.let { cropToBox(bitmap, it) }
+                                    if (crop != null) {
+                                        val embedding = embedder.embed(crop)
+                                        capturedCaptures.add(EnrollmentCapture(embedding, bitmapToJpeg(bitmap)))
+                                        lockoutUntilMs = System.currentTimeMillis() + CAPTURE_LOCKOUT_MS
+                                        stability = StabilityState()
+                                    }
                                 }
                             }
                         },
-                        enabled = latestBitmap != null && embedderHolder.value != null,
+                        enabled = latestBitmap != null && detectorHolder.value != null && embedderHolder.value != null &&
+                            capturedCaptures.size < ENROLLMENT_STEP_COUNT,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(stringResource(R.string.enroll_medication_add_capture_button))
+                        Text(stringResource(R.string.enroll_medication_manual_capture_fallback_button))
                     }
                     Button(
                         onClick = {
-                            vm.onCapturesReady(capturedEmbeddings.toList())
+                            vm.onCapturesReady(capturedCaptures.toList())
                             step = EnrollStep.CONFIRM
                         },
-                        enabled = capturedEmbeddings.isNotEmpty(),
+                        enabled = capturedCaptures.isNotEmpty(),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(stringResource(R.string.enroll_medication_continue_button))
@@ -259,7 +364,7 @@ fun EnrollMedicationScreen(
                         OutlinedButton(
                             onClick = {
                                 vm.reset()
-                                capturedEmbeddings.clear()
+                                capturedCaptures.clear()
                                 step = EnrollStep.CAPTURE
                             },
                             modifier = Modifier.fillMaxWidth()
@@ -294,13 +399,11 @@ private fun rotateIfNeeded(bitmap: Bitmap, rotationDegrees: Int): Bitmap {
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
 }
 
-/** Decupeaza regiunea centrala a lui `bitmap` corespunzatoare ghidajului vizual afisat pe ecran
- * (`widthFraction`/`heightFraction` din dimensiunea totala, centrate) — fara nicio detectie,
- * spre deosebire de `ui/vision/DetectionCrop.kt::cropToBox`. */
-private fun centerCrop(bitmap: Bitmap, widthFraction: Float, heightFraction: Float): Bitmap {
-    val cropWidth = (bitmap.width * widthFraction).toInt().coerceIn(1, bitmap.width)
-    val cropHeight = (bitmap.height * heightFraction).toInt().coerceIn(1, bitmap.height)
-    val left = (bitmap.width - cropWidth) / 2
-    val top = (bitmap.height - cropHeight) / 2
-    return Bitmap.createBitmap(bitmap, left, top, cropWidth, cropHeight)
+/** Comprima cadrul BRUT (nu crop-ul) la JPEG — pastrat lânga embedding ca sa poata fi
+ * RE-procesat integral (detect->crop->embed) de ReembedStaleEnrollmentsProcessor la o viitoare
+ * actualizare de model (Faza 4e), fara ca userul sa reinroleze manual. */
+private fun bitmapToJpeg(bitmap: Bitmap): ByteArray {
+    val stream = ByteArrayOutputStream()
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 85, stream)
+    return stream.toByteArray()
 }

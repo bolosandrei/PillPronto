@@ -210,8 +210,7 @@
     <string name="associate_gtin_reset_button">Scan the next one</string>
 
     <string name="enroll_medication_title">Enroll medication (experimental)</string>
-    <string name="enroll_medication_capture_hint">Align the box inside the rectangle and tap "Add capture" from several angles (3-5 recommended), then "Continue".</string>
-    <string name="enroll_medication_add_capture_button">Add capture</string>
+    <string name="enroll_medication_capture_hint">Follow the steps below — captures happen automatically, with no button press, whenever the box is held steady inside the frame.</string>
     <string name="enroll_medication_capture_count">Captures: %1$d</string>
     <string name="enroll_medication_continue_button">Continue</string>
     <string name="enroll_medication_model_missing">AI model missing from the app (.tflite) — showing only the camera feed, no detection.</string>
@@ -221,6 +220,11 @@
     <string name="enroll_medication_reset_button">Enroll the next one</string>
     <string name="enroll_medication_clear_gallery_button">Clear local gallery (after changing the model)</string>
     <string name="enroll_medication_gallery_cleared">The local gallery has been cleared.</string>
+    <string name="enroll_medication_step_align">Align the box inside the frame</string>
+    <string name="enroll_medication_step_rotate">Step %1$d/%2$d — gently rotate the box for a different angle</string>
+    <string name="enroll_medication_manual_capture_fallback_button">Manual capture</string>
+    <string name="enroll_medication_low_quality_hint">Image too blurry — hold the box steadier</string>
+    <string name="recognition_no_box_detected">No box detected — try again</string>
 
     <string name="recognize_medication_title">Recognize medication (experimental)</string>
     <string name="recognize_medication_hint">Align the already-enrolled box inside the rectangle and tap "Recognize".</string>

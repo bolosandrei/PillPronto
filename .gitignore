@@ -19,6 +19,9 @@ app/build/
 .DS_Store
 Thumbs.db
 
+# ==== Claude Code (sesiune/config locala, nu face parte din proiect) ====
+/.claude/
+
 # ==== Artefacte de build ====
 *.apk
 *.aab
@@ -48,5 +51,7 @@ local.env
 scripts/__pycache__/
 scripts/artifacts/
 # Greutati pretrained descarcate automat de ultralytics in cwd (yolo11n-seg.pt, mobile_sam.pt) —
-# nu autor, doar cache local, redescarcat automat la nevoie.
+# nu autor, doar cache local, redescarcat automat la nevoie. Si la radacina (nu doar scripts/) —
+# ultralytics descarca in cwd, care uneori e radacina repo-ului daca scriptul a rulat de acolo.
 scripts/*.pt
+/*.pt

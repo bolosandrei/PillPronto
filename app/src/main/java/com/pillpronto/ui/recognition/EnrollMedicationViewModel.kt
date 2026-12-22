@@ -44,13 +44,13 @@ class EnrollMedicationViewModel @Inject constructor(
     val state = _state.asStateFlow()
 
     private var searchJob: Job? = null
-    private var pendingEmbeddings: List<FloatArray> = emptyList()
+    private var pendingCaptures: List<EnrollmentCapture> = emptyList()
 
-    /** Apelat de ecran cand userul termina pasul de captura (buton "Continua") — trece la pasul
-     * de confirmare (cautare + alegere din Nomenclator). */
-    fun onCapturesReady(embeddings: List<FloatArray>) {
-        pendingEmbeddings = embeddings
-        _state.update { it.copy(captureCount = embeddings.size, lastSaved = null) }
+    /** Apelat de ecran cand userul termina pasul de captura (automat, dupa ultimul pas ghidat, sau
+     * manual din "Continua") — trece la pasul de confirmare (cautare + alegere din Nomenclator). */
+    fun onCapturesReady(captures: List<EnrollmentCapture>) {
+        pendingCaptures = captures
+        _state.update { it.copy(captureCount = captures.size, lastSaved = null) }
     }
 
     fun onQuery(v: String) {
@@ -70,18 +70,18 @@ class EnrollMedicationViewModel @Inject constructor(
     /** Salveaza CATE UN RAND per embedding capturat, toate legate de `entry.codCim` — vezi
      * `EnrolledMedicationRepository` pt. motivarea "un rand per captura, nu un vector mediat". */
     fun onSuggestionPicked(entry: NomenclatureEntry) {
-        val embeddings = pendingEmbeddings
-        if (embeddings.isEmpty()) return
+        val captures = pendingCaptures
+        if (captures.isEmpty()) return
         searchJob?.cancel()
         viewModelScope.launch {
-            embeddings.forEach { embedding -> enrollMedication(entry.codCim, embedding) }
+            captures.forEach { capture -> enrollMedication(entry.codCim, capture.embedding, capture.sourceImage) }
             _state.update { it.copy(lastSaved = entry, query = "", suggestions = emptyList()) }
         }
     }
 
     /** Pregateste ecranul pt. urmatoarea inrolare. */
     fun reset() {
-        pendingEmbeddings = emptyList()
+        pendingCaptures = emptyList()
         searchJob?.cancel()
         _state.update { EnrollMedicationUiState() }
     }

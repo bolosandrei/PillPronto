@@ -1,4 +1,4 @@
-package com.pillpronto.ui.vision
+package com.pillpronto.data.vision
 
 import android.content.Context
 import android.graphics.Bitmap

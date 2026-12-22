@@ -10,8 +10,8 @@ import javax.inject.Inject
 class EnrollMedicationUseCase @Inject constructor(
     private val enrolledMedicationRepository: EnrolledMedicationRepository
 ) {
-    suspend operator fun invoke(codCim: String, embedding: FloatArray) {
-        if (codCim.isBlank() || embedding.isEmpty()) return
-        enrolledMedicationRepository.save(codCim, embedding)
+    suspend operator fun invoke(codCim: String, embedding: FloatArray, sourceImage: ByteArray) {
+        if (codCim.isBlank() || embedding.isEmpty() || sourceImage.isEmpty()) return
+        enrolledMedicationRepository.save(codCim, embedding, sourceImage)
     }
 }
