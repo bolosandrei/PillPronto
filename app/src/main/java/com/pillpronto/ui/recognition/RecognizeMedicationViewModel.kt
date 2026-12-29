@@ -3,6 +3,7 @@ package com.pillpronto.ui.recognition
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.pillpronto.domain.model.RecognitionResult
+import com.pillpronto.domain.usecase.RankedCandidate
 import com.pillpronto.domain.usecase.RecognizeMedicationUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,8 +15,8 @@ import javax.inject.Inject
 data class RecognizeMedicationUiState(
     val isRecognizing: Boolean = false,
     val result: RecognitionResult? = null,
-    // TEMPORAR (diagnostic, Faza 4c-i) — vezi RecognizeMedicationUseCase.rankedCandidates.
-    val debugCandidates: List<Pair<String, Float>> = emptyList()
+    // TEMPORAR (diagnostic, Faza 4c-i, extins Faza 4d Pas 0) — vezi RecognizeMedicationUseCase.rankedCandidates.
+    val debugCandidates: List<RankedCandidate> = emptyList()
 )
 
 /** Partea de nearest-neighbor a ecranului de recunoaștere (Faza 4c-i) — pattern identic

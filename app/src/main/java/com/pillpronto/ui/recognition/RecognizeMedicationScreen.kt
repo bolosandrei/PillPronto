@@ -220,12 +220,13 @@ fun RecognizeMedicationScreen(
                     null -> {}
                 }
 
-                // TEMPORAR (diagnostic, Faza 4c-i) — similaritatea cu TOATE medicamentele
-                // inrolate, nu doar castigatorul. De sters dupa ce recalibram pragul.
+                // TEMPORAR (diagnostic, Faza 4c-i, extins Faza 4d Pas 0) — similaritatea SI
+                // pragul adaptiv pt. TOATE medicamentele inrolate, nu doar castigatorul. De sters
+                // dupa ce confirmam pe device ca hardening-ul reduce fals-pozitivele.
                 if (state.debugCandidates.isNotEmpty()) {
                     Text(
-                        "[debug] " + state.debugCandidates.joinToString(" · ") { (codCim, similarity) ->
-                            "$codCim: ${(similarity * 100).toInt()}%"
+                        "[debug] " + state.debugCandidates.joinToString(" · ") { candidate ->
+                            "${candidate.codCim}: ${(candidate.similarity * 100).toInt()}% / prag ${(candidate.threshold * 100).toInt()}%"
                         },
                         style = MaterialTheme.typography.bodySmall
                     )

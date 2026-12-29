@@ -49,6 +49,7 @@ import com.pillpronto.data.vision.cropToBox
 import com.pillpronto.R
 import com.pillpronto.core.permissions.Permissions
 import com.pillpronto.core.ui.components.BackTopAppBar
+import com.pillpronto.domain.model.RecognitionResult
 import com.pillpronto.domain.vision.Detection
 import com.pillpronto.domain.vision.tracking.MultiObjectTracker
 import java.util.concurrent.Executors
@@ -56,6 +57,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 private const val TAG = "VisionScanScreen"
+
+// Faza 4d Pas 0 — esantionare marginita per track confirmat (NU o inferenta pe fiecare cadru):
+// vezi VisionScanViewModel.finalizeResults pt. vot-majoritar intre cele MAX_SAMPLES_PER_TRACK
+// esantioane. SAMPLE_SPACING_MS evita sa capturam 3 cadre aproape identice imediat consecutive.
+private const val MAX_SAMPLES_PER_TRACK = 3
+private const val SAMPLE_SPACING_MS = 400L
 
 /** Ecran experimental de scanare vizuala — feed live de camera (Faza 3a-i) + detectie generica
  * (Faza 3a-ii, model YOLO11n-seg preantrenat COCO) + masca de segmentare reala per detectie
@@ -102,11 +109,17 @@ fun VisionScanScreen(padding: PaddingValues, onBack: () -> Unit, vm: VisionScanV
 
     // Faza 5a — cache trackId -> info recunoscuta (nume + status doza), populat asincron. Scris
     // atat din coroutine-urile de recunoastere (Dispatchers.Default) cat si citit din compozitie —
-    // SnapshotStateMap e sigur pt. asta (ca orice State Compose). `dispatchedTrackIds` (NU State —
-    // citit/scris DOAR din thread-ul executorului de analiza, secvential per cadru) evita sa
-    // rulam recunoasterea de mai multe ori pt. acelasi track cat timp raspunsul e in curs.
+    // SnapshotStateMap e sigur pt. asta (ca orice State Compose).
+    // Faza 4d Pas 0 — recunoasterea NU mai e o inferenta unica per track: pana la
+    // MAX_SAMPLES_PER_TRACK esantioane independente (cadre diferite, separate de SAMPLE_SPACING_MS)
+    // sunt acumulate inainte de vot-majoritar (VisionScanViewModel.finalizeResults). Cele 3 structuri
+    // de mai jos (NU State — citite/scrise DOAR din thread-ul executorului de analiza, secvential
+    // per cadru) inlocuiesc vechiul `dispatchedTrackIds` (care lansa o SINGURA inferenta, niciodata
+    // reverificata).
     val trackInfoCache = remember { mutableStateMapOf<Int, VisionScanViewModel.TrackInfo?>() }
-    val dispatchedTrackIds = remember { mutableSetOf<Int>() }
+    val trackSampleCount = remember { mutableMapOf<Int, Int>() }
+    val trackLastSampleAtMs = remember { mutableMapOf<Int, Long>() }
+    val trackSamplesCache = remember { mutableMapOf<Int, MutableList<RecognitionResult>>() }
     var panelsVisible by remember { mutableStateOf(true) }
 
     DisposableEffect(Unit) {
@@ -146,23 +159,43 @@ fun VisionScanScreen(padding: PaddingValues, onBack: () -> Unit, vm: VisionScanV
                                 imageSize = IntSize(bitmap.width, bitmap.height)
 
                                 // Curata track-urile disparute (nu mai apar in cadrul curent) din
-                                // ambele structuri, ca sa nu creasca nemarginit pe o sesiune lunga.
+                                // toate structurile, ca sa nu creasca nemarginit pe o sesiune lunga.
                                 val currentTrackIds = tracked.mapNotNull { it.trackId }.toSet()
-                                val stale = dispatchedTrackIds - currentTrackIds
-                                stale.forEach { dispatchedTrackIds.remove(it); trackInfoCache.remove(it) }
+                                val stale = trackSampleCount.keys - currentTrackIds
+                                stale.forEach {
+                                    trackSampleCount.remove(it)
+                                    trackLastSampleAtMs.remove(it)
+                                    trackSamplesCache.remove(it)
+                                    trackInfoCache.remove(it)
+                                }
 
                                 val embedder = embedderHolder.value
                                 if (embedder != null) {
+                                    val now = System.currentTimeMillis()
                                     tracked.forEach { detection ->
                                         val trackId = detection.trackId ?: return@forEach
-                                        // .add(...) intoarce true doar la prima adaugare — evita
-                                        // sa lansam recunoasterea de mai multe ori pt. acelasi track.
-                                        if (dispatchedTrackIds.add(trackId)) {
+                                        val sampledSoFar = trackSampleCount[trackId] ?: 0
+                                        val lastSampleAt = trackLastSampleAtMs[trackId] ?: 0L
+                                        // Esantionare marginita (Faza 4d Pas 0) — cel mult
+                                        // MAX_SAMPLES_PER_TRACK inferente per track, spatiate ca
+                                        // sa capteze cadre efectiv diferite, NU la fiecare cadru.
+                                        if (sampledSoFar < MAX_SAMPLES_PER_TRACK && now - lastSampleAt >= SAMPLE_SPACING_MS) {
+                                            trackSampleCount[trackId] = sampledSoFar + 1
+                                            trackLastSampleAtMs[trackId] = now
                                             cropToBox(bitmap, detection)?.let { crop ->
                                                 scope.launch(Dispatchers.Default) {
                                                     val embedding = embedder.embed(crop)
-                                                    val info = runCatching { vm.resolveTrackInfo(embedding) }.getOrNull()
-                                                    trackInfoCache[trackId] = info
+                                                    val result = runCatching { vm.recognize(embedding) }
+                                                        .getOrDefault(RecognitionResult.NoMatch)
+                                                    val samples = synchronized(trackSamplesCache) {
+                                                        trackSamplesCache.getOrPut(trackId) { mutableListOf() }
+                                                            .apply { add(result) }
+                                                            .toList()
+                                                    }
+                                                    if (samples.size >= MAX_SAMPLES_PER_TRACK) {
+                                                        val finalResult = vm.finalizeResults(samples)
+                                                        trackInfoCache[trackId] = runCatching { vm.resolveTrackInfo(finalResult) }.getOrNull()
+                                                    }
                                                 }
                                             }
                                         }

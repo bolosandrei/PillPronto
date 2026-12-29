@@ -1152,11 +1152,75 @@ contribuitori de încredere cu zeci de medicamente înrolate.
   `EnrollMedicationViewModelTest`, `FakeEnrolledMedicationRepository` — `savedSourceImages`
   separat de `saved`, ca `RecognizeMedicationUseCaseTest`/`ClearEnrolledMedicationsUseCaseTest`
   să nu fie atinse, scriu direct în `saved` ocolind `save()`).
-- **NECOMIS** — toate schimbările (Kotlin + scripturi Python + asset `.tflite` nou) sunt locale,
-  neadăugate la git, fără branch/PR. Cercetarea nouă (#92-94) e deja scrisă în
+- **MERGEUIT pe `main`** (PR #35, commit `2e6cd51`, 2026-12-22, branch
+  `feature/faza4e-reenrollment-self-healing` șters local+origin) — bundle-uit împreună cu Faza 4d
+  (detectorul retrenat pe dataset extins, deja gata necomis din sesiunea anterioară). Cercetarea
+  nouă (#92-94) e deja scrisă în
   `note_studiu_lucrari.md`/`plan_consolidare_research.md`/`bibliografie_research.md`/`thesis.bib`.
-  **Sesiunea viitoare**: commit+push+PR+merge (dacă userul confirmă); apoi Faza 4d Pas 0
-  (hardening recunoaștere — prag adaptiv, calibrare fundal gol) rămâne următorul subiect mare.
+
+### Faza 4d, Pas 0 — hardening recunoaștere împotriva fals-pozitivelor (implementat, testat live pe device — 2026-12-22)
+
+**Context**: fix-ul de crop din Faza 4e a reparat o cauză reală, dar testarea live a scos la
+iveală riscul deja flagat teoretic în backlog — un obiect NEÎNROLAT (cutie de ciocolată) a dat
+66%/70% pe rând, exact pe muchia `SIMILARITY_THRESHOLD=0.7f`. Cu un singur medicament înrolat,
+`SIMILARITY_MARGIN` nu oferea nicio protecție reală (fără al 2-lea candidat de comparat).
+
+- **CL2N (centrare înainte de similaritate cosine)** — `domain/recognition/EmbeddingCentering.kt`
+  (`FloatArray.centered(mean: FloatArray?)`, no-op pe `null`) + `domain/recognition/
+  EmbeddingCentroid.kt` (`MEAN`, centroid FIX calculat O SINGURĂ DATĂ offline din setul de
+  antrenare al embedder-ului — NU din galeria de înrolare, care ar fi aproape degenerată cu
+  1-10 clase, vezi `plan_consolidare_research.md` secțiunea C pt. motivare). `scripts/
+  compute_embedding_mean.py` (nou) rulează `EmbeddingNetRawExport` (graful fără L2-normalize,
+  Faza 4e) peste `Poze Antrenare Model/`, 143 poze — rezultat lipit direct în `EmbeddingCentroid.MEAN`.
+- **Prag adaptiv per-medicament** (Swiss DINO #5, reconfirmat independent de ANCHOR #95) —
+  `RecognizeMedicationUseCase.kt` rescris: `RankedCandidate(codCim, similarity, threshold)`,
+  `adaptiveThreshold()` calculează percentila 5 pe similaritățile PERECHE dintre capturile proprii
+  ale unui medicament, `threshold = max(SIMILARITY_THRESHOLD, percentila5)` — niciodată mai slab
+  decât pragul fix. Cu <2 capturi, cade pe fallback-ul 0.7 (identic cu azi, verificat că toate
+  cele 5 teste EXISTENTE trec neschimbate).
+- **Agregare pe multiple cadre** (VeriMedi #49) la punctul REAL de recunoaștere live
+  (`VisionScanScreen`/`VisionScanViewModel`, Faza 5a) — `dispatchedTrackIds` (o singură inferență
+  per track, niciodată reverificată) înlocuit cu `trackSampleCount`/`trackLastSampleAtMs`/
+  `trackSamplesCache`: până la 3 eșantioane independente (spațiate 400ms) per track confirmat,
+  `VisionScanViewModel.finalizeResults()` (pur, testabil) cere vot-majoritar 2/3 pe codCim înainte
+  de a coloriza definitiv un contur.
+- **Scoase explicit din scop**: calibrare pe crop-uri de fundal gol (#10 — cere date care nu
+  există încă) și re-rank contextual cu `isDoseActionable` (#7 — ajută doar la ambiguitate ÎNTRE
+  medicamente înrolate, nu la cazul "un medicament vs. obiect neînrolat").
+- **Bug real de tip găsit + fixat la compilare** (nu la testare live): `maxOf(SIMILARITY_THRESHOLD,
+  percentile5)` nu compila — `percentile5` ieșea `Double` (interpolare cu `SELF_CONSISTENCY_PERCENTILE`,
+  o constantă `Double`), nu `Float`; fix: conversie explicită la `Float` înainte de `maxOf`.
+- **Decizie de design găsită necesară abia la compilare**: un parametru `centroid` injectat prin
+  Hilt în constructorul `RecognizeMedicationUseCase` (ca testele să poată trece `null`) a EȘUAT la
+  compilare — Dagger/Hilt NU folosește valoarea implicită Kotlin pt. un parametru fără binding
+  explicit (`[Dagger/MissingBinding] float[] cannot be provided`), contrar presupunerii inițiale.
+  Fix: `EmbeddingCentroid.MEAN` rămâne citit direct (fără parametru de constructor, zero risc
+  Hilt) — testele folosesc în schimb un helper `vec(vararg values)` care construiește
+  `EmbeddingCentroid.MEAN + values` (padat): după centrare, rezultatul e matematic IDENTIC cu
+  vectorii mici originali (`floatArrayOf(1f, 0f)` etc.), independent de valorile reale ale
+  centroidului — testele rămân robuste la o viitoare retrenare a embedder-ului.
+- **Testare live pe device, 2026-12-22**:
+  - Cutia de ciocolată (neînrolată): similaritate acum **44-56%** pe mai multe scanări — clar sub
+    orice prag posibil (înainte: 66-70%, chiar deasupra pragului fix o dată din câteva). Direcție
+    confirmată: riscul de fals-pozitiv s-a redus semnificativ.
+  - Primul medicament înrolat (4 capturi dintr-o singură sesiune ghidată): similaritate
+    **64-86%**, uneori SUB propriul prag adaptiv (fals-negativ ocazional — contur gri în loc de
+    colorat). Cauză probabilă: cele 4 capturi au ieșit prea asemănătoare între ele (puțină rotație
+    reală în timpul sesiunii de înrolare), deci percentila 5 (statistică din doar 6 perechi) a
+    ieșit artificial de strictă.
+  - Al doilea medicament înrolat (sesiune separată): similaritate **91-96%**, consistent peste
+    prag — recunoaștere fiabilă.
+  - **Decizie explicită a userului**: tradeoff-ul acceptat ca atare (gri ocazional pe medicamentul
+    1 < culoare greșită pe un obiect necunoscut) — NU s-a ajustat formula pragului acum. Userul a
+    întrebat dacă o a doua sesiune de înrolare (capturi suplimentare, condiții diferite) ar
+    îmbunătăți situația — răspuns: DA, probabil (mai multe perechi = percentilă mai robustă, mai
+    puțin sensibilă la o sesiune unică prea omogenă) — recomandat ca prim pas, înainte de orice
+    ajustare de cod. Nereîncercat încă în această sesiune.
+- **Verificare**: `./gradlew testDebugUnitTest` + `./gradlew assembleDebug` — ambele trec curat.
+  Teste noi: `EmbeddingCenteringTest`, `VisionScanViewModelTest` (`finalizeResults`), 4 teste noi
+  în `RecognizeMedicationUseCaseTest` (fallback n<2, prag ridicat de capturi strânse, query
+  adevărat tot trece, floor păstrat la capturi răspândite) — toate verificate manual matematic
+  înainte de rulare (nu doar presupuse).
 
 ---
 
@@ -1247,24 +1311,18 @@ contribuitori de încredere cu zeci de medicamente înrolate.
     când userul are pozele sau vrea să înceapă spike-ul ARCore.
 - **Faza 4d (propusă, derivată din cercetare amplă 2026-12-18/19) — hardening recunoaștere +
   extindere date detector, NEÎNCEPUTĂ:**
-  - *Siguranță (prioritate maximă)*: Pas 0, înainte de orice altceva — testează empiric rata de
-    fals-pozitiv a `RecognizeMedicationUseCase` pe cutii NEÎNROLATE (3 surse independente din
-    cercetare arată 74-84% fals-"recunoscut" pe clase neantrenate cu metric learning fără
-    protecție — risc direct: culoare greșită = status de doză greșit afișat). De proiectat
-    ÎMPREUNĂ (aceeași zonă de cod): prag adaptiv per-medicament (percentile pe distanțe
-    intra-clasă din enrollment) + calibrare pe crop-uri de fundal gol (din exemple negative) +
-    re-rank contextual folosind `isDoseActionable`. Centrare (CL2N) înainte de similaritate
-    cosine — cost aproape zero, de verificat întâi dacă ArcFace/`CosineSimilarity.kt` acoperă
-    deja parțial. Agregare/verificare pe multiple cadre la recunoaștere (nu doar o inferență per
-    track confirmat).
-    **CONFIRMAT EMPIRIC pe device, nu doar teoretic (2026-12-22, Faza 4e)**: cu un singur
-    medicament înrolat, `RecognitionScreen` a dat pe o cutie de ciocolată NEÎNROLATĂ 66%
-    ("necunoscut", corect) la o încercare și **70% ("recunoscut" ca medicamentul înrolat, GREȘIT)**
-    la alta — exact pe muchia `SIMILARITY_THRESHOLD = 0.7f` (`RecognizeMedicationUseCase.kt`).
-    Observație suplimentară, nedocumentată până acum: cu UN SINGUR medicament înrolat,
-    `SIMILARITY_MARGIN` (0.05) nu oferă nicio protecție reală — nu există al 2-lea candidat de
-    comparat, deci singura barieră e pragul brut de 0.7. Userul a decis explicit (2026-12-22) să
-    NU abordeze asta azi — rămâne Pas 0, următoarea sesiune dedicată acestui subiect.
+  - *Siguranță (prioritate maximă)*: Pas 0 — **✅ IMPLEMENTAT, testat live pe device
+    (2026-12-22)** — vezi secțiunea 7, "Faza 4d, Pas 0" pt. detalii complete (CL2N + prag adaptiv
+    per-medicament + agregare multi-cadru). Calibrare pe crop-uri de fundal gol și re-rank
+    contextual rămân EXPLICIT scoase din scop (motivate acolo), de reluat doar dacă (a) apare o
+    sesiune foto nouă cu exemple negative, sau (b) combinația curentă se dovedește insuficientă.
+    **Rezultat live**: fals-pozitiv pe obiect neînrolat redus de la 66-70% la 44-56% (direcție
+    confirmată, nu verdict statistic definitiv). Tradeoff acceptat explicit de user: recunoaștere
+    pe primul medicament înrolat a devenit ocazional mai strictă (gri în loc de colorat, 64-86%
+    cu prag uneori peste acel interval) — probabil din cauza unei singure sesiuni de înrolare cu
+    prea puțină variație reală între cele 4 capturi. **Următorul pas sugerat, netestat încă**:
+    reînrolează medicamentul 1 cu o a doua sesiune (condiții diferite — lumină/fundal/unghiuri
+    real distincte), înainte de orice ajustare de cod a formulei de prag.
   - **Extindere date pt. detectorul de cutii — IMPLEMENTATĂ, testată, 2026-12-20**: 3 scripturi
     noi (`download_background_textures.py`, `copy_paste_augment.py`,
     `import_roboflow_box_dataset.py`, `import_kaggle_box_dataset.py`) au extins
